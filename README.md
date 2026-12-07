@@ -1,36 +1,75 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Corgi Bank — Phase 3
 
-## Getting Started
+Business checking account creation and simulated incoming deposits, backed by PostgreSQL double-entry bookkeeping.
 
-First, run the development server:
+## Setup
+
+Requires Node 20+, an existing Neon database with `db/migrations/0001_initial_schema.sql` already applied, and `psql` for migrations. Do **not** rerun `0001` on an existing database.
+
+```bash
+npm ci
+# Put DATABASE_URL in .env (server only; never prefix it with NEXT_PUBLIC_).
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0002_one_account_per_business.sql
+```
+
+Set `SESSION_SECRET` to a random value of at least 32 characters in `.env` and in the deployment environment. For example, generate one with `openssl rand -hex 32`. The app refuses to issue or verify sessions without it.
+
+Provision one owner and one operations reviewer with separate passwords. This command creates the business and users; it does not open the bank account. Passwords must have at least 12 characters. Run it once with the desired names and credentials:
+
+```bash
+export DATABASE_URL='postgresql://...'
+export BUSINESS_NAME='Example LLC'
+export OWNER_EMAIL='owner@example.com'
+export OWNER_PASSWORD='a unique password of 12+ characters'
+export OPERATIONS_EMAIL='reviewer@example.com'
+export OPERATIONS_PASSWORD='another unique password of 12+ characters'
+node scripts/provision-users.mjs
+```
+
+Existing users are never overwritten by the provisioning script. Keep these credentials private. Owners are tied to their business in `users.business_id`. Operations users can read all accounts, transactions, and journals; only they can settle deposits by default. Do not enable `ENABLE_DEMO_SETTLEMENT=true` outside an explicitly controlled demo environment.
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000). For production, set `DATABASE_URL` and `SESSION_SECRET` as server environment variables on Vercel.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Manual workflow
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. Sign in with the owner credentials and click **Open account**. Recorded, available, and pending balances show `$0.00`.
+2. Enter `500.00` under **Add funds**. The deposit is `PENDING`; pending incoming shows `$500.00` while recorded and available stay `$0.00`.
+3. Sign out and sign in as the operations reviewer. Open `/operations`, inspect the deposit and its external transaction ID, then click **Settle**.
+4. Inspect the journal: one `$500.00` debit to `CASH` and one `$500.00` credit to `CUSTOMER_DEPOSITS`, both tied to the deposit transaction.
+5. Sign back in as the owner. Recorded and available show `$500.00`; pending incoming shows `$0.00`, and the transaction is `COMPLETED`.
+6. Repeating `POST /api/deposits/<id>/settle` as operations returns the same completed transaction and does not change the balance.
 
-## Learn More
+## API
 
-To learn more about Next.js, take a look at the following resources:
+All routes require a signed HTTP-only session cookie. Use `POST /api/auth/login` with `{ "email": "...", "password": "..." }`, then `POST /api/auth/logout` to sign out.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+| Method | Route | Role | Body or query |
+|---|---|---|---|
+| POST | `/api/accounts` | Owner | None; returns existing account on retry |
+| GET | `/api/accounts` | Owner | None |
+| GET | `/api/accounts/:id/balance` | Owner of account or operations | None |
+| POST | `/api/deposits` | Owner | `{ "amountCents": 50000 }` |
+| POST | `/api/deposits/:id/settle` | Operations (or demo owner when enabled) | None |
+| GET | `/api/transactions` | Owner or operations | Optional `accountId` for owner; required for operations |
+| GET | `/api/operations` | Operations | None; includes accounts, deposits, and journals |
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The owner UI accepts dollars and converts them to integer cents before calling the API. The API itself accepts only positive safe integers in cents. Account access is checked on the server.
 
-## Deploy on Vercel
+## Tests
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```bash
+npm test
+npm run lint
+npx tsc --noEmit
+npm run build
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+`npm test` uses `TEST_DATABASE_URL` or `DATABASE_URL`, creates a randomly named temporary schema, applies migrations there, checks the deposit lifecycle and rollback, and drops that schema afterward. It uses a direct Neon connection because the pooler does not accept the per-connection `search_path` startup option. Do not point it at a database where your role cannot create schemas.
+
+## Current limits
+
+Deposits are simulated; no actual money moves. There are no cards, outbound payments, reconciliation, or self-service user registration in this phase. An administrator provisions the owner and reviewer accounts. Sessions expire after eight hours and are signed with `SESSION_SECRET`.

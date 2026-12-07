@@ -21,3 +21,4 @@ psql "$DATABASE_URL" -f db/migrations/0001_initial_schema.sql
 | #    | File                     | Summary                                                                       |
 |------|--------------------------|-------------------------------------------------------------------------------|
 | 0001 | `0001_initial_schema.sql` | Businesses, users, accounts, cards, holds, transactions, double-entry ledger, webhooks, discrepancies, balance view |
+| 0002 | `0002_one_account_per_business.sql` | Enforces one business checking account per business |
