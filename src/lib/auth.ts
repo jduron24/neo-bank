@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { cookies } from 'next/headers';
+import { io } from 'next/cache';
 import { query } from './db';
 import { BankError } from './ledger';
 
@@ -33,6 +34,9 @@ export async function login(email: string, password: string) {
 }
 export async function logout() { (await cookies()).delete(cookieName); }
 export async function currentUser(): Promise<User | null> {
+  // Session expiry and identity must be evaluated for the current request,
+  // including during partial prefetches of pages that call this helper.
+  await io();
   const value = (await cookies()).get(cookieName)?.value;
   if (!value) return null;
   const [payload, mac] = value.split('.');

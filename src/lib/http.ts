@@ -1,6 +1,8 @@
 import { BankError } from './ledger';
+import Stripe from 'stripe';
 export function errorResponse(error: unknown) {
   if (error instanceof BankError) return Response.json({ error: error.message }, { status: error.status });
+  if (error instanceof Stripe.errors.StripeError) return Response.json({ error: `Stripe sandbox: ${error.message}` }, { status: 502 });
   console.error(error);
   return Response.json({ error: 'Internal server error' }, { status: 500 });
 }
