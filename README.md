@@ -1,4 +1,4 @@
-# Corgi Bank — Phases 3, 4, 5A, and 5B
+# Corgi Bank — business banking sandbox
 
 Phase 4 adds Stripe Issuing sandbox virtual cards and card purchase processing.
 
@@ -6,21 +6,27 @@ Phase 5A adds Plaid Transfer sandbox bank-account linking. Linking does not init
 
 Phase 5B adds one outbound ACH credit payment method through Plaid Transfer sandbox.
 
+The operations Reconciliation tab compares Stripe Issuing and Plaid Transfer records with internal transactions and journals.
+
+Owners can create a demo business login from the sign-in screen, then choose whether to open a business checking account.
+
 Business checking account creation and simulated incoming deposits, backed by PostgreSQL double-entry bookkeeping.
 
 ## Setup
 
-Requires Node 20+, an existing Neon database with `db/migrations/0001_initial_schema.sql` already applied, and `psql` for migrations. Apply each numbered migration only once. On an existing Phase 5A database, only `0005` is new.
+Requires Node 20+, an existing Neon database with `db/migrations/0001_initial_schema.sql` already applied, and `psql` for migrations. Apply each numbered migration only once. On an existing Phase 5B database, apply `0006_reconciliation.sql`.
 
 ```bash
 npm ci
 # Put DATABASE_URL in .env (server only; never prefix it with NEXT_PUBLIC_).
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0005_outbound_payments.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0006_reconciliation.sql
 ```
 
 Set `SESSION_SECRET` to a random value of at least 32 characters in `.env` and in the deployment environment. For example, generate one with `openssl rand -hex 32`. The app refuses to issue or verify sessions without it.
 
-Provision one owner and one operations reviewer with separate passwords. This command creates the business and users; it does not open the bank account. Passwords must have at least 12 characters. Run it once with the desired names and credentials:
+For local development, the sign-in screen lets a new owner choose **Create a business login**. In a deployed demo, set `ENABLE_DEMO_SIGNUP=true` to show and enable that registration option. It is disabled by default in production. Registration creates an owner and business profile but does not open a checking account or move funds. The owner can click **Open account** after signing in.
+
+Provision an operations reviewer with the existing administrator script when setting up the trial. The script also provisions an owner and business if you want a preloaded demo; do not rerun it for an existing email. Passwords must have at least 12 characters:
 
 ```bash
 export DATABASE_URL='postgresql://...'
@@ -32,7 +38,7 @@ export OPERATIONS_PASSWORD='another unique password of 12+ characters'
 node scripts/provision-users.mjs
 ```
 
-Existing users are never overwritten by the provisioning script. Keep these credentials private. Owners are tied to their business in `users.business_id`. Operations users can read all accounts, transactions, and journals; only they can settle deposits by default. Do not enable `ENABLE_DEMO_SETTLEMENT=true` outside an explicitly controlled demo environment.
+Existing users are never overwritten by the provisioning script. Keep these credentials private. Owners are tied to their business in `users.business_id`; self-registration can create only the `OWNER` role. Operations users can read all accounts, transactions, and journals; only they can settle deposits by default. Do not enable `ENABLE_DEMO_SETTLEMENT=true` outside an explicitly controlled demo environment.
 
 If an existing owner or reviewer forgets their password, a database administrator can reset it from an interactive terminal. The script prompts privately for the new password and changes only that user's password hash; it does not create a new business or account. Use the email originally provisioned for that user:
 
@@ -50,7 +56,7 @@ Open [http://localhost:3000](http://localhost:3000). For production, set `DATABA
 
 ## Manual workflow
 
-1. Sign in with the owner credentials and click **Open account**. Recorded, available, and pending balances show `$0.00`.
+1. Create a demo business login on the sign-in screen, or sign in with a provisioned owner. Click **Open account**. Recorded, available, and pending balances show `$0.00`.
 2. Enter `500.00` under **Add funds**. The deposit is `PENDING`; pending incoming shows `$500.00` while recorded and available stay `$0.00`.
 3. Sign out and sign in as the operations reviewer. Open `/operations`, inspect the deposit and its external transaction ID, then click **Settle**.
 4. Inspect the journal: one `$500.00` debit to `CASH` and one `$500.00` credit to `CUSTOMER_DEPOSITS`, both tied to the deposit transaction.
@@ -64,6 +70,7 @@ All routes require a signed HTTP-only session cookie. Use `POST /api/auth/login`
 | Method | Route | Role | Body or query |
 |---|---|---|---|
 | POST | `/api/accounts` | Owner | None; returns existing account on retry |
+| POST | `/api/auth/register` | Public when demo signup is enabled | `{ "businessName": "Demo LLC", "ownerName": "Demo Owner", "email": "owner@example.com", "password": "12+ characters" }` |
 | GET | `/api/accounts` | Owner | None |
 | GET | `/api/accounts/:id/balance` | Owner of account or operations | None |
 | POST | `/api/deposits` | Owner | `{ "amountCents": 50000 }` |
@@ -83,8 +90,15 @@ All routes require a signed HTTP-only session cookie. Use `POST /api/auth/login`
 | POST | `/api/webhooks/plaid` | Plaid | Signed `TRANSFER_EVENTS_UPDATE` notification |
 | POST | `/api/operations/plaid/sync` | Operations | Retrieve and process Plaid Transfer events |
 | POST | `/api/sandbox/plaid/transfers/:id/simulate` | Operations, sandbox enabled | `{ "eventType": "posted" | "settled" | "returned" | "failed" }` |
+| GET / POST | `/api/operations/reconciliation` | Operations | View cases and runs, or start a provider comparison |
+| PATCH | `/api/operations/reconciliation/:id` | Operations | Record `INVESTIGATING` or `RESOLVED` with review notes |
+| POST | `/api/operations/reconciliation/:id/correction` | Operations | Post one immutable balance adjustment after explicit review |
 
 The owner UI accepts dollars and converts them to integer cents before calling the API. The API itself accepts only positive safe integers in cents. Account access is checked on the server.
+
+### Live dashboard updates
+
+The owner and operations dashboards refresh server data about every five seconds while the tab is visible, and again when it regains focus. The refresh updates React data without reloading the document or clearing in-progress forms. Balances count toward their new ledger-derived values; newly arrived activity rows enter with a short animation. Reduced-motion preferences disable these effects. After a deposit, card action, payment, bank connection, or reviewer action, the page also refreshes immediately. Stripe and Plaid webhooks remain the source of financial changes; the UI never estimates a balance from an API response. A webhook that arrives just after an action appears on the next visible refresh.
 
 ## Tests
 
@@ -131,6 +145,16 @@ Plaid's sandbox Transfer ledger is separate from both the Stripe Issuing test fi
 
 To reproduce the acceptance scenario, start with `$500.00` cleared internally and an active linked bank account. Send `$100.00` from the owner dashboard. Confirm recorded `$500.00`, available `$400.00`, pending outbound `$100.00`. As operations, post the transfer, then settle it; recorded and available become `$400.00`. Return it; both become `$500.00`. Use `/operations` to inspect the Plaid event IDs, cursor, internal and external statuses, return code, and both balanced journals. Replay of a processed event increments its delivery count without a second posting. The actual sandbox run reached these balances and recorded return code `R01`.
 
+## Operations reconciliation
+
+Open `/operations/reconciliation` as the operations reviewer. **Run comparison** fetches sandbox Stripe Issuing transactions for the saved card and Plaid Transfer records, then compares provider IDs, amounts, and statuses with internal transactions. The page shows missing internal records, missing external records, amount differences, and status differences alongside the latest provider snapshot and related ledger lines. Each run and its counts are stored in Neon. Repeating a run does not create duplicate open cases.
+
+Reviewers can mark a case investigating or resolved with notes. For a verified money difference, **Post correction** requires an amount, balance direction, notes, and an acknowledgment. The server locks the account, checks available funds for a decrease, and posts a new balanced `ADJUSTMENT` journal linked to the case. It never edits an original journal, and retrying a posted correction returns the existing transaction. Status-only differences should be resolved through provider event sync or documented review rather than an adjustment.
+
+The comparison is intentionally bounded to 500 records per provider and known internal cards and linked Plaid accounts. If the provider result exceeds that limit, the run fails without labeling unexamined records as missing. This is a manual sandbox review tool, not continuous production reconciliation. Provider snapshots contain only IDs, amounts, types, statuses, and account links; full bank credentials and card details are not stored.
+
+The first live sandbox comparison retrieved two Stripe Issuing transactions and one Plaid transfer. All three matched internal records; the run found zero differences. Isolated tests separately exercise missing and mismatched records without altering live provider data.
+
 ## Stripe Issuing sandbox setup
 
 Set these **server-side** values in `.env` for local development and in Vercel for deployment:
@@ -154,7 +178,7 @@ Neon account funds do not automatically fund Stripe's test Issuing balance. If S
 ### Card acceptance scenario
 
 1. Sign in as an owner, open an account, initiate a $500 deposit, and have operations settle it as described above. Confirm recorded and available balances are `$500.00`.
-2. On the owner dashboard, click **Create virtual card**. Only last four digits, brand, and status are shown; full card credentials are never stored in Neon or sent to the dashboard.
+2. On the owner dashboard, click **Create card**, read the linked Stripe Issuing Authorized User Terms, check the acceptance box yourself, and click **Accept and create card**. The server records the request IP and acceptance time with Stripe. If an earlier attempt left an incomplete Stripe cardholder, this step completes that existing cardholder. Only last four digits, brand, and status are shown; full card credentials are never stored in Neon or sent to the dashboard. Vercel supplies the client IP through its forwarded headers; a local or custom proxy must provide a valid `x-forwarded-for` value.
 3. In **Stripe sandbox testing**, click **Authorize $80**. Once the signed request webhook is processed, refresh: recorded `$500.00`, available `$420.00`, active hold `$80.00`.
 4. Click **Settle $65**. After the `issuing_transaction.created` capture webhook processes, refresh: recorded and available `$435.00`, active hold `$0.00`. The journal debits `CUSTOMER_DEPOSITS` and credits `CASH` by 6500 cents.
 5. Click **Refund $65**. After the refund webhook processes, refresh: recorded and available `$500.00`. The refund has its own transaction and journal linked to the original purchase.
@@ -162,6 +186,8 @@ Neon account funds do not automatically fund Stripe's test Issuing balance. If S
 
 The sandbox controls are owner-only and run actual Stripe test-helper APIs. Their HTTP responses initiate Stripe activity; only verified webhook deliveries change internal financial records. If an event fails, `/operations` shows the error. Stripe retries non-2xx asynchronous webhook responses, and the event remains retryable.
 
+If **Authorize $80** returns an approval but no hold appears, check the status message beneath the sandbox controls. The button waits briefly for the internal hold and reports when the webhook has not arrived. In the same Stripe sandbox as `STRIPE_SECRET_KEY`, configure the Issuing **Authorization endpoint** under Issuing settings for `issuing_authorization.request` and a regular **snapshot** event destination for `issuing_authorization.created`, `issuing_authorization.updated`, `issuing_transaction.created`, and `issuing_card.updated`. Point both at `https://<your-domain>/api/webhooks/stripe`, set their matching `whsec_` values in `STRIPE_AUTH_WEBHOOK_SECRET` and `STRIPE_WEBHOOK_SECRET`, and redeploy. For localhost, keep `stripe listen` running and restart Next.js after changing the CLI signing secret. Do not settle an authorization until its $80 hold appears in the app; an approval in Stripe alone does not reserve internal funds.
+
 ## Current limits
 
-Deposits are simulated; no actual money moves through Neon. There are no physical cards, incoming Plaid transfers, scheduled payments, production banking, disputes, full reconciliation, or self-service user registration. An administrator provisions the owner and reviewer accounts. Sessions expire after eight hours and are signed with `SESSION_SECRET`. Refunds with multiple possible original captures are flagged for investigation, not posted automatically. This trial's `ppd` ACH credit assumes the linked fictional account is consumer-owned; business recipients would require an appropriate `ccd` flow and recipient onboarding.
+Deposits are simulated; no actual money moves through Neon. There are no physical cards, incoming Plaid transfers, scheduled payments, production banking, disputes, continuous production reconciliation, or email verification and recovery. An administrator provisions the reviewer account. Sessions expire after eight hours and are signed with `SESSION_SECRET`. Demo registration is not identity verification or KYC. Refunds with multiple possible original captures are flagged for investigation, not posted automatically. This trial's `ppd` ACH credit assumes the linked fictional account is consumer-owned; business recipients would require an appropriate `ccd` flow and recipient onboarding.

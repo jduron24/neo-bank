@@ -1,6 +1,6 @@
 import { requireOwner, requireUser } from '@/lib/auth';
-import { createVirtualCard, getCard } from '@/lib/cards';
-import { errorResponse } from '@/lib/http';
+import { cardholderTermsAcceptance, createVirtualCard, getCard } from '@/lib/cards';
+import { errorResponse, jsonObject } from '@/lib/http';
 import { BankError, getAccountForBusiness } from '@/lib/ledger';
 import { connection } from 'next/server';
 async function ownerAccount() {
@@ -14,7 +14,12 @@ export async function GET() {
   try { return Response.json(await getCard((await ownerAccount()).id)); }
   catch (error) { return errorResponse(error); }
 }
-export async function POST() {
-  try { return Response.json(await createVirtualCard((await ownerAccount()).id), { status: 201 }); }
+export async function POST(request: Request) {
+  try {
+    const account = await ownerAccount();
+    const body = await jsonObject(request);
+    const acceptance = cardholderTermsAcceptance(request, body.acceptTerms);
+    return Response.json(await createVirtualCard(account.id, acceptance), { status: 201 });
+  }
   catch (error) { return errorResponse(error); }
 }

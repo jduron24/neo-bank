@@ -8,6 +8,6 @@ export async function POST(request: Request) {
     const { amountCents } = await jsonObject(request);
     validateCents(amountCents);
     const auth = await stripe().testHelpers.issuing.authorizations.create({ card: card.stripe_card_id, amount: amountCents, currency: 'usd' });
-    return Response.json({ id: auth.id, approved: auth.approved, status: auth.status });
+    return Response.json({ id: auth.id, approved: auth.approved, status: auth.status, reason: auth.request_history?.at(-1)?.reason ?? null });
   } catch (error) { return errorResponse(error); }
 }

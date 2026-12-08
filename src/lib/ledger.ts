@@ -3,7 +3,7 @@ import type { PoolClient } from 'pg';
 import { query, transaction } from './db';
 
 export type Account = { id: string; business_id: string; name: string; currency: string; status: string; created_at: Date };
-export type BankTransaction = { id: string; account_id: string; type: string; status: string; amount_cents: string; currency: string; description: string | null; provider: string; external_id: string; created_at: Date; settled_at: Date | null };
+export type BankTransaction = { id: string; account_id: string; parent_transaction_id: string | null; type: string; status: string; amount_cents: string; currency: string; description: string | null; provider: string; external_id: string; created_at: Date; settled_at: Date | null };
 export type Balance = { account_id: string; currency: string; recorded_balance_cents: string; available_balance_cents: string; pending_inbound_cents: string; card_hold_cents: string; pending_outbound_cents: string };
 
 export class BankError extends Error {

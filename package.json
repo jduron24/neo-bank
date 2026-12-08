@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "tsx tests/ledger.test.ts && tsx tests/payments.test.ts",
+    "test": "tsx tests/ledger.test.ts && tsx tests/payments.test.ts && tsx tests/reconciliation.test.ts && tsx tests/registration.test.ts && tsx tests/cards.test.ts",
     "verify:plaid-sandbox": "node --env-file=.env --import tsx scripts/verify-plaid-sandbox.ts"
   },
   "dependencies": {

@@ -1,13 +1,26 @@
 import type { Stripe } from 'stripe';
+import { isIP } from 'node:net';
 import { query, transaction } from './db';
 import { BankError } from './ledger';
 import { stripe } from './integrations/stripe';
 
 export type CardRecord = { id: string; account_id: string; stripe_card_id: string; stripe_cardholder_id: string; last_four: string | null; brand: string | null; status: string; created_at: Date };
+export type CardholderTermsAcceptance = { ip: string; date: number; user_agent?: string };
+
+export function cardholderTermsAcceptance(request: Request, accepted: unknown): CardholderTermsAcceptance {
+  if (accepted !== true) throw new BankError('Accept the Stripe Issuing Authorized User Terms before creating a card', 400);
+  // Vercel replaces this header at its edge. Local Next.js also sets x-forwarded-for.
+  const forwarded = request.headers.get(process.env.VERCEL ? 'x-vercel-forwarded-for' : 'x-forwarded-for');
+  const ip = forwarded?.split(',')[0]?.trim();
+  if (!ip || !isIP(ip)) throw new BankError('Your IP address is unavailable; card terms acceptance cannot be recorded', 400);
+  const userAgent = request.headers.get('user-agent');
+  return { ip, date: Math.floor(Date.now() / 1000), ...(userAgent ? { user_agent: userAgent } : {}) };
+}
+
 export async function getCard(accountId: string) {
   return (await query<CardRecord>('SELECT * FROM cards WHERE account_id=$1', [accountId])).rows[0] ?? null;
 }
-export async function createVirtualCard(accountId: string): Promise<CardRecord> {
+export async function createVirtualCard(accountId: string, acceptance: CardholderTermsAcceptance): Promise<CardRecord> {
   // Account lock serializes creation. Deterministic Stripe keys make retries safe
   // even if Stripe succeeds but the database transaction subsequently fails.
   return transaction(async client => {
@@ -34,8 +47,9 @@ export async function createVirtualCard(accountId: string): Promise<CardRecord> 
         billing: { address: { line1: '123 Test Street', city: 'San Francisco', state: 'CA', country: 'US', postal_code: '94103' } },
         metadata: { internal_account_id: accountId },
       }, { idempotencyKey: `corgi:${accountId}:cardholder:v2` });
-    } else if (!cardholder.phone_number || cardholder.requirements?.past_due?.includes('individual.first_name') || cardholder.requirements?.past_due?.includes('individual.last_name')) {
-      cardholder = await stripe().issuing.cardholders.update(cardholder.id, { phone_number: '+18008675309', individual: { first_name: 'Corgi', last_name: 'Demo Owner' } });
+    }
+    if (!cardholder.individual?.card_issuing?.user_terms_acceptance?.date || !cardholder.individual.card_issuing.user_terms_acceptance.ip || !cardholder.phone_number || cardholder.requirements?.past_due?.includes('individual.first_name') || cardholder.requirements?.past_due?.includes('individual.last_name') || cardholder.requirements?.past_due?.some(requirement => requirement.startsWith('individual.card_issuing.user_terms_acceptance.'))) {
+      cardholder = await stripe().issuing.cardholders.update(cardholder.id, { phone_number: '+18008675309', individual: { first_name: 'Corgi', last_name: 'Demo Owner', card_issuing: { user_terms_acceptance: acceptance } } });
     }
     if (cardholder.livemode || cardholder.status !== 'active') throw new BankError('Active test cardholder required', 503);
     if (cardholder.requirements?.past_due?.length) throw new BankError(`Stripe cardholder requirements remain: ${cardholder.requirements.past_due.join(', ')}`, 409);

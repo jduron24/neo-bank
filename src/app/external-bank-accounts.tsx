@@ -1,12 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRouter } from 'next/navigation';
 import { usePlaidLink, type PlaidLinkOnSuccessMetadata } from 'react-plaid-link';
 import type { ExternalBankAccount } from '@/lib/external-bank-accounts';
 
 type Candidate = { id: string; name: string; mask: string | null; subtype: string };
 
 export default function ExternalBankAccounts({ accounts, enabled }: { accounts: ExternalBankAccount[]; enabled: boolean }) {
+  const router = useRouter();
   const [linkToken, setLinkToken] = useState<string | null>(null);
   const [publicToken, setPublicToken] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -50,7 +52,8 @@ export default function ExternalBankAccounts({ accounts, enabled }: { accounts: 
       const response = await fetch('/api/plaid/exchange-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ publicToken, plaidAccountId: selectedId }) });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? 'Could not save bank account');
-      window.location.reload();
+      setPublicToken(null); setCandidates([]); setLinkToken(null);
+      router.refresh();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not save bank account'); setBusy(false); }
   }
 
