@@ -1,18 +1,21 @@
-# Corgi Bank — Phases 3 and 4
+# Corgi Bank — Phases 3, 4, 5A, and 5B
 
 Phase 4 adds Stripe Issuing sandbox virtual cards and card purchase processing.
+
+Phase 5A adds Plaid Transfer sandbox bank-account linking. Linking does not initiate a transfer or change customer balances.
+
+Phase 5B adds one outbound ACH credit payment method through Plaid Transfer sandbox.
 
 Business checking account creation and simulated incoming deposits, backed by PostgreSQL double-entry bookkeeping.
 
 ## Setup
 
-Requires Node 20+, an existing Neon database with `db/migrations/0001_initial_schema.sql` already applied, and `psql` for migrations. Do **not** rerun `0001` on an existing database.
+Requires Node 20+, an existing Neon database with `db/migrations/0001_initial_schema.sql` already applied, and `psql` for migrations. Apply each numbered migration only once. On an existing Phase 5A database, only `0005` is new.
 
 ```bash
 npm ci
 # Put DATABASE_URL in .env (server only; never prefix it with NEXT_PUBLIC_).
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0002_one_account_per_business.sql
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0003_one_virtual_card_per_account.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/0005_outbound_payments.sql
 ```
 
 Set `SESSION_SECRET` to a random value of at least 32 characters in `.env` and in the deployment environment. For example, generate one with `openssl rand -hex 32`. The app refuses to issue or verify sessions without it.
@@ -30,6 +33,14 @@ node scripts/provision-users.mjs
 ```
 
 Existing users are never overwritten by the provisioning script. Keep these credentials private. Owners are tied to their business in `users.business_id`. Operations users can read all accounts, transactions, and journals; only they can settle deposits by default. Do not enable `ENABLE_DEMO_SETTLEMENT=true` outside an explicitly controlled demo environment.
+
+If an existing owner or reviewer forgets their password, a database administrator can reset it from an interactive terminal. The script prompts privately for the new password and changes only that user's password hash; it does not create a new business or account. Use the email originally provisioned for that user:
+
+```bash
+node --env-file=.env scripts/reset-password.mjs owner@example.com
+```
+
+For a deployment, run the same command with the deployment's `DATABASE_URL` available in the administrator's environment. There is no self-service password reset or email recovery in this work trial.
 
 ```bash
 npm run dev
@@ -65,6 +76,13 @@ All routes require a signed HTTP-only session cookie. Use `POST /api/auth/login`
 | POST | `/api/sandbox/stripe/capture` | Owner, sandbox enabled | `{ "authorizationId": "iauth_...", "amountCents": 6500 }` |
 | POST | `/api/sandbox/stripe/refund` | Owner, sandbox enabled | `{ "purchaseId": "internal-uuid", "amountCents": 6500 }` |
 | POST | `/api/sandbox/stripe/reverse` | Owner, sandbox enabled | `{ "authorizationId": "iauth_..." }` |
+| POST | `/api/plaid/link-token` | Owner | None; creates a Transfer Link token |
+| POST | `/api/plaid/exchange-token` | Owner | `{ "publicToken": "public-sandbox-...", "plaidAccountId": "..." }` |
+| GET | `/api/bank-accounts` | Owner | Returns only that business's safe account display fields |
+| POST / GET | `/api/payments` | Owner | Create or list outbound payments; POST body: `{ "recipientBankAccountId": "uuid", "amountCents": 10000, "description": "Vendor payout", "idempotencyKey": "uuid" }` |
+| POST | `/api/webhooks/plaid` | Plaid | Signed `TRANSFER_EVENTS_UPDATE` notification |
+| POST | `/api/operations/plaid/sync` | Operations | Retrieve and process Plaid Transfer events |
+| POST | `/api/sandbox/plaid/transfers/:id/simulate` | Operations, sandbox enabled | `{ "eventType": "posted" | "settled" | "returned" | "failed" }` |
 
 The owner UI accepts dollars and converts them to integer cents before calling the API. The API itself accepts only positive safe integers in cents. Account access is checked on the server.
 
@@ -78,6 +96,40 @@ npm run build
 ```
 
 `npm test` uses `TEST_DATABASE_URL` or `DATABASE_URL`, creates a randomly named temporary schema, applies migrations there, checks the deposit lifecycle and rollback, and drops that schema afterward. It uses a direct Neon connection because the pooler does not accept the per-connection `search_path` startup option. Do not point it at a database where your role cannot create schemas.
+
+## Plaid Transfer sandbox setup
+
+Set these server-side variables in `.env` and in the Vercel environment:
+
+```text
+PLAID_CLIENT_ID=...
+PLAID_SECRET=...
+PLAID_ENV=sandbox
+PLAID_SANDBOX_ENABLED=true
+PLAID_TOKEN_ENCRYPTION_KEY=<64 hexadecimal characters>
+```
+
+Generate the encryption key with `openssl rand -hex 32`. Keep the same key for as long as any stored Item token may be needed; changing it would make those encrypted tokens unreadable in Phase 5B. Do not use a `NEXT_PUBLIC_` prefix for credentials or the encryption key. The server refuses Plaid environments other than sandbox.
+
+On the owner dashboard, open a business account if needed, then click **Connect a test bank account** under **External bank accounts**. In Plaid Link, select a test institution and use `user_good` / `pass_good`. Choose a checking or savings account, then click **Save bank account**. The dashboard shows its institution, name, mask, and connection status. No bank credentials, access token, full account number, or routing number are stored in the browser or returned by the app API.
+
+For automated sandbox verification without the Link UI, run `npm run verify:plaid-sandbox`. It uses Plaid's sandbox public-token helper with First Platypus Bank (`ins_109508`), exchanges the token through the application service, and saves one fictional account to the existing Neon database. It verifies the stored token is encrypted and recorded and available balances have not changed. Each run creates another sandbox Item and account connection.
+
+The Phase 5A sandbox verification succeeded: Plaid created a Transfer Link token, exchanged a sandbox public token, returned a checking account at First Platypus Bank, and the connection was saved in Neon. Phase 5B adds the outbound transfer lifecycle below; incoming Plaid transfers remain future work.
+
+## Outbound ACH payments (Phase 5B)
+
+An owner selects a linked checking or savings account in **Send payment**, enters an amount and description (1–15 printable characters), and submits. The server uses a UUID request key to prevent repeat submissions, locks the internal account, checks available funds, and creates a `PENDING` `OUTBOUND_PAYMENT`. The existing `account_balances` view immediately subtracts pending outbound payments from availability without changing recorded balance. Plaid authorization and transfer creation happen after the database transaction commits, so a network request never holds the account lock. The recipient account is the owner's linked Plaid sandbox account; unrelated third-party recipients are outside this trial.
+
+The payment uses a Plaid **credit** over standard ACH with the `ppd` class for the fictional consumer test account. Plaid's authorization request carries the stable payment idempotency key; transfer creation uses its authorization ID for idempotency. Definite provider rejection marks the payment `FAILED` and releases the reservation. If a network outcome is uncertain, the payment stays pending and reserved. Repeating the same request key retries safely; operations can sync events and investigate the transfer ID or authorization ID. Provider transfer events are processed in event-ID order with a durable cursor. Failed processing leaves the cursor in place for retry.
+
+On `settled`, the service atomically debits `CUSTOMER_DEPOSITS`, credits `CASH`, marks the payment `COMPLETED`, and removes the pending reservation. On a later `returned`, it keeps the original journal, posts a separate linked `PAYMENT_RETURN` journal that debits `CASH` and credits `CUSTOMER_DEPOSITS`, and marks the original payment `RETURNED`. A return before settlement removes the reservation without a return journal. Unique posting keys and provider event IDs prevent double accounting.
+
+For deployed webhook delivery, configure Plaid Transfer's webhook URL as `https://<your-domain>/api/webhooks/plaid` in the Plaid Dashboard. The handler verifies Plaid's `Plaid-Verification` JWT with Plaid's public key and the raw-body SHA-256 before syncing events. The local sandbox acceptance run used the protected operations **Sync Plaid events** action because a public webhook URL was not configured; signed Plaid webhook delivery to Vercel remains to be verified.
+
+Plaid's sandbox Transfer ledger is separate from both the Stripe Issuing test financial account and the internal Neon ledger. Confirm its available balance via `/transfer/ledger/get` before a payout. In this trial, Plaid's sandbox ledger had `$100.00` available for one `$100.00` credit. Plaid sandbox transfers do not advance automatically; the operations view can call Plaid's real `/sandbox/transfer/simulate` API for posted, settled, returned, or failed, then fetch the resulting events. [Plaid Transfer sandbox guide](https://plaid.com/docs/transfer/sandbox/)
+
+To reproduce the acceptance scenario, start with `$500.00` cleared internally and an active linked bank account. Send `$100.00` from the owner dashboard. Confirm recorded `$500.00`, available `$400.00`, pending outbound `$100.00`. As operations, post the transfer, then settle it; recorded and available become `$400.00`. Return it; both become `$500.00`. Use `/operations` to inspect the Plaid event IDs, cursor, internal and external statuses, return code, and both balanced journals. Replay of a processed event increments its delivery count without a second posting. The actual sandbox run reached these balances and recorded return code `R01`.
 
 ## Stripe Issuing sandbox setup
 
@@ -112,4 +164,4 @@ The sandbox controls are owner-only and run actual Stripe test-helper APIs. Thei
 
 ## Current limits
 
-Deposits are simulated; no actual money moves through Neon. There are no physical cards, outbound payments, disputes, reconciliation, or self-service user registration. An administrator provisions the owner and reviewer accounts. Sessions expire after eight hours and are signed with `SESSION_SECRET`. Refunds with multiple possible original captures are flagged for investigation, not posted automatically.
+Deposits are simulated; no actual money moves through Neon. There are no physical cards, incoming Plaid transfers, scheduled payments, production banking, disputes, full reconciliation, or self-service user registration. An administrator provisions the owner and reviewer accounts. Sessions expire after eight hours and are signed with `SESSION_SECRET`. Refunds with multiple possible original captures are flagged for investigation, not posted automatically. This trial's `ppd` ACH credit assumes the linked fictional account is consumer-owned; business recipients would require an appropriate `ccd` flow and recipient onboarding.

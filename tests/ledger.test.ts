@@ -20,6 +20,7 @@ try {
   await admin.query(readFileSync('db/migrations/0001_initial_schema.sql', 'utf8'));
   await admin.query(readFileSync('db/migrations/0002_one_account_per_business.sql', 'utf8'));
   await admin.query(readFileSync('db/migrations/0003_one_virtual_card_per_account.sql', 'utf8'));
+  await admin.query(readFileSync('db/migrations/0004_external_bank_accounts.sql', 'utf8'));
   process.env.DATABASE_URL = directUrl.toString();
   process.env.PGOPTIONS = `-c search_path=${schema}`;
   const { pool, query, transaction } = await import('../src/lib/db');
@@ -28,6 +29,7 @@ try {
   const { decideAuthorization, reconcileAuthorization, postIssuingTransaction } = await import('../src/lib/issuing-ledger');
   const { assertSandboxAccess } = await import('../src/lib/sandbox');
   const { processStripeEvent } = await import('../src/lib/stripe-webhooks');
+  const { getExternalBankAccounts } = await import('../src/lib/external-bank-accounts');
   try {
     const business = (await query<{ id: string }>("INSERT INTO businesses(name) VALUES('Test business') RETURNING id")).rows[0];
     const other = (await query<{ id: string }>("INSERT INTO businesses(name) VALUES('Other business') RETURNING id")).rows[0];
@@ -36,6 +38,10 @@ try {
     assert.equal((await createAccount(business.id)).id, account.id);
     const otherAccount = await createAccount(other.id);
     assert.notEqual(otherAccount.id, account.id);
+    await query("INSERT INTO external_bank_accounts(account_id,plaid_item_id,plaid_account_id,access_token_encrypted,institution_name,account_name,account_type,account_mask) VALUES($1,'item_test','plaid_account_test','v1:test:test:test','Sandbox Bank','Checking','checking','1234')", [account.id]);
+    assert.equal((await getExternalBankAccounts(account.id)).length, 1);
+    assert.equal((await getExternalBankAccounts(otherAccount.id)).length, 0);
+    assert.equal(JSON.stringify(await getExternalBankAccounts(account.id)).includes('access_token_encrypted'), false);
     await assert.rejects(authorizeAccount({ id: randomUUID(), business_id: other.id, name: 'Other', email: 'other@example.com', role: 'OWNER' }, account.id));
     const zero = await getAccountBalance(account.id);
     assert.equal(Number(zero.recorded_balance_cents), 0); assert.equal(Number(zero.available_balance_cents), 0);
@@ -125,7 +131,7 @@ try {
       decideAuthorization({ ...auth, id: 'iauth_concurrent_2', pending_request: { amount: 30000 } } as Stripe.Issuing.Authorization),
     ]);
     assert.deepEqual(concurrent.sort(), [false, true]);
-    console.log('Ledger and card workflow passed: authorization, decline, reversal, partial capture, duplicate posting, refund, out-of-order event, concurrent spend, rollback');
+    console.log('Ledger, card, and external bank account checks passed: owner isolation, authorization, decline, reversal, partial capture, duplicate posting, refund, out-of-order event, concurrent spend, rollback');
   } finally { await pool.end(); }
 } finally {
   await admin.query('SET search_path TO public');
