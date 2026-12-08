@@ -2,12 +2,13 @@ import { currentUser } from '@/lib/auth';
 import { getReconciliationView } from '@/lib/reconciliation';
 import { redirect } from 'next/navigation';
 import { Suspense } from 'react';
+import { ReconciliationSkeleton } from '../../loading-screens';
 import ReconciliationReview from './review';
 
 export const instant = false;
 
 export default function ReconciliationPage() {
-  return <Suspense fallback={<main className="shell"><p>Loading reconciliation…</p></main>}><Content /></Suspense>;
+  return <Suspense fallback={<ReconciliationSkeleton />}><Content /></Suspense>;
 }
 
 async function Content() {

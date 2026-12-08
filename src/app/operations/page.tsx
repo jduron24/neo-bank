@@ -3,9 +3,10 @@ import { redirect } from 'next/navigation';
 import { query } from '@/lib/db';
 import Operations from './review';
 import { Suspense } from 'react';
+import { OperationsSkeleton } from '../loading-screens';
 export const instant = false;
 export default function OperationsPage() {
-  return <Suspense fallback={<main className="shell"><p>Loading operations…</p></main>}><OperationsContent /></Suspense>;
+  return <Suspense fallback={<OperationsSkeleton />}><OperationsContent /></Suspense>;
 }
 
 async function OperationsContent() {
